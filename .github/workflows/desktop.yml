@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Prepare Linux linker and virtual display
@@ -40,8 +40,10 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          rustup update stable --no-self-update
-          rustup default stable
+          # ashpd 0.8 requires the earlier Rust type-inference behavior on Linux.
+          rustup toolchain install 1.97.1 --profile minimal --no-self-update
+          rustup override set 1.97.1
+          rustc --version
           cargo build --release --locked
           cargo test --release --locked
           mkdir -p smoke/nested
@@ -77,7 +79,7 @@ jobs:
           target/release/Discope.app/Contents/MacOS/disk-analyzer --scan smoke | tee scan.log
           grep '11 logical bytes .* 2 files .* 2 folders .* 0 unreadable' scan.log
           ditto -c -k --keepParent target/release/Discope.app Discope-macOS-arm64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Discope-${{ matrix.name }}
           path: Discope-${{ matrix.name }}.*

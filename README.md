@@ -29,7 +29,7 @@ On macOS and Linux, **Size on disk** totals allocated file bytes and counts hard
 
 ## Build from source
 
-Discope is written in Rust using egui. Use a current Rust toolchain and build from the repository directory.
+Discope is written in Rust using egui. The release uses Rust 1.97.1. For the same toolchain, run `rustup toolchain install 1.97.1` and `rustup override set 1.97.1` in the repository directory. The Linux file dialog dependency in this release is incompatible with Rust 1.100.1.
 
 On macOS, install the Xcode command-line tools, then run:
 
