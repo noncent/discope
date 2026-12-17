@@ -20,8 +20,8 @@ fn main() -> Result<(), eframe::Error> {
         match disk_scanner::scan(Path::new(&path), &disk_scanner::ScanControl::default()) {
             Ok(usage) => {
                 println!(
-                "{} bytes · {} files · {} folders · {} unreadable · {} separate volumes · {:.3} s",
-                usage.size(), usage.files, usage.folders, usage.unreadable, usage.skipped_volumes,
+                "{} bytes · {} logical bytes · {} files · {} folders · {} unreadable · {} separate volumes · {:.3} s",
+                usage.size(), usage.nodes[0].logical, usage.files, usage.folders, usage.unreadable, usage.skipped_volumes,
                 usage.elapsed.as_secs_f64(),
             )
             }

@@ -1,6 +1,6 @@
 [package]
 name = "disk-analyzer"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 
 [dependencies]
@@ -20,5 +20,5 @@ trash = "3"
 rust_xlsxwriter = { version = "0.102", features = ["constant_memory"] }
 tempfile = "3"
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

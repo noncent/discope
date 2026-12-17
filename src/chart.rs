@@ -91,7 +91,7 @@ impl ChartCache {
         });
         self.center = rect.center();
         self.outer = (rect.width().min(rect.height()) * 0.47).max(1.0);
-        self.hub = self.outer * 0.174;
+        self.hub = (self.outer * 0.20).max(34.0).min(self.outer * 0.4);
         self.sectors.clear();
 
         let mut rings = [0.0; WIDTHS.len() + 1];
@@ -108,18 +108,24 @@ impl ChartCache {
             sectors: &mut self.sectors,
         };
         builder.branch(focus, [0.0, TAU], 0, Color32::WHITE);
+        // Only reserve space for rings that actually contain data.
+        let used = self
+            .sectors
+            .iter()
+            .map(|s| s.radius[1] + 0.42)
+            .fold(self.hub, f32::max);
+        if used > self.hub {
+            let scale = (self.outer - self.hub) / (used - self.hub);
+            for sector in &mut self.sectors {
+                sector.radius[0] = self.hub + (sector.radius[0] - 0.42 - self.hub) * scale + 0.42;
+                sector.radius[1] = self.hub + (sector.radius[1] + 0.42 - self.hub) * scale - 0.42;
+            }
+        }
         let mut mesh = egui::Mesh::default();
         for sector in &self.sectors {
             sector.mesh(&mut mesh, self.center, sector.color);
         }
         self.mesh = mesh;
-    }
-
-    pub fn smaller_objects(&self, focus: NodeId) -> Option<NodeId> {
-        self.sectors.iter().find_map(|sector| match sector.target {
-            Target::Smaller { parent, first } if parent == focus => Some(first),
-            _ => None,
-        })
     }
 
     pub fn hit(&self, pos: Pos2) -> Option<Target> {
@@ -285,6 +291,10 @@ mod tests {
             );
         }
         assert_eq!(cache.hit(cache.center), None);
+        assert_eq!(
+            cache.hit(cache.center + Vec2::new(0., cache.outer - 3.)),
+            Some(Target::Node(2))
+        );
     }
 
     #[test]

@@ -6,7 +6,18 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
-const HEADERS: [&str; 4] = ["Name", "Type", "Allocated size (bytes)", "Size"];
+const HEADERS: [&str; 6] = [
+    "Name",
+    "Type",
+    if cfg!(windows) {
+        "Size (bytes)"
+    } else {
+        "Allocated size (bytes)"
+    },
+    "Size",
+    "File size (bytes)",
+    "Measurement",
+];
 const EXCEL_ROWS: usize = 1_048_575;
 const EXCEL_MAX_EXACT_DECIMAL: u64 = 999_999_999_999_999;
 
@@ -45,8 +56,13 @@ impl ExportFormat {
         let mut file = NamedTempFile::new_in(directory)?;
         let entries = &usage.nodes[usage.children(folder)];
         match self {
-            Self::Excel => write_excel(file.as_file_mut(), entries).map_err(io::Error::other)?,
-            Self::Csv => write_csv(BufWriter::new(file.as_file_mut()), entries)?,
+            Self::Excel => write_excel(file.as_file_mut(), entries, usage.has_logical)
+                .map_err(io::Error::other)?,
+            Self::Csv => write_csv(
+                BufWriter::new(file.as_file_mut()),
+                entries,
+                usage.has_logical,
+            )?,
         }
         file.as_file().sync_all()?;
         let result = if overwrite {
@@ -74,7 +90,17 @@ fn entry_type(node: &Node) -> &'static str {
     }
 }
 
-fn write_csv(mut out: impl Write, entries: &[Node]) -> io::Result<()> {
+fn measurement(node: &Node, current: bool) -> &'static str {
+    match node.kind {
+        Kind::Unreadable => "Unavailable",
+        Kind::OtherVolume => "Separate volume",
+        _ if !current => "Legacy scan",
+        _ if !node.complete => "Partial",
+        _ => "Measured",
+    }
+}
+
+fn write_csv(mut out: impl Write, entries: &[Node], current: bool) -> io::Result<()> {
     // A UTF-8 BOM lets Excel recognize non-ASCII filenames when opening the file directly.
     out.write_all(b"\xef\xbb\xbf")?;
     writeln!(out, "{}\r", HEADERS.join(","))?;
@@ -83,10 +109,14 @@ fn write_csv(mut out: impl Write, entries: &[Node]) -> io::Result<()> {
         write_csv_name(&mut out, &name)?;
         let kind = entry_type(node);
         if let Some(bytes) = entry_size(node) {
-            writeln!(out, ",{kind},{bytes},{}\r", format_size(bytes, DECIMAL))?;
+            write!(out, ",{kind},{bytes},{},", format_size(bytes, DECIMAL))?;
+            if current {
+                write!(out, "{}", node.logical)?;
+            }
         } else {
-            writeln!(out, ",{kind},,\r")?;
+            write!(out, ",{kind},,,")?;
         }
+        writeln!(out, ",{}\r", measurement(node, current))?;
     }
     out.flush()
 }
@@ -109,7 +139,7 @@ fn write_csv_name(out: &mut impl Write, name: &str) -> io::Result<()> {
     out.write_all(b"\"")
 }
 
-fn write_excel(out: &mut File, entries: &[Node]) -> Result<(), XlsxError> {
+fn write_excel(out: &mut File, entries: &[Node], current: bool) -> Result<(), XlsxError> {
     let mut workbook = Workbook::new();
     let heading = Format::new()
         .set_bold()
@@ -131,6 +161,8 @@ fn write_excel(out: &mut File, entries: &[Node]) -> Result<(), XlsxError> {
         sheet.set_column_width(1, 19)?;
         sheet.set_column_width(2, 25)?;
         sheet.set_column_width(3, 17)?;
+        sheet.set_column_width(4, 24)?;
+        sheet.set_column_width(5, 20)?;
         sheet.set_freeze_panes(1, 0)?;
         for (column, label) in HEADERS.iter().enumerate() {
             sheet.write_string_with_format(0, column as u16, *label, &heading)?;
@@ -140,14 +172,17 @@ fn write_excel(out: &mut File, entries: &[Node]) -> Result<(), XlsxError> {
             sheet.write_string(row, 0, node.name.to_string_lossy())?;
             sheet.write_string(row, 1, entry_type(node))?;
             if let Some(bytes) = entry_size(node) {
-                if bytes <= EXCEL_MAX_EXACT_DECIMAL {
-                    sheet.write_number_with_format(row, 2, bytes as f64, &bytes_format)?;
-                } else {
-                    // Preserve the exact count when it exceeds Excel's numeric precision.
-                    sheet.write_string(row, 2, bytes.to_string())?;
+                for (column, value) in [(2, Some(bytes)), (4, current.then_some(node.logical))] {
+                    let Some(value) = value else { continue };
+                    if value <= EXCEL_MAX_EXACT_DECIMAL {
+                        sheet.write_number_with_format(row, column, value as f64, &bytes_format)?;
+                    } else {
+                        sheet.write_string(row, column, value.to_string())?;
+                    }
                 }
                 sheet.write_string(row, 3, format_size(bytes, DECIMAL))?;
             }
+            sheet.write_string(row, 5, measurement(node, current))?;
         }
         sheet.autofilter(0, 0, nodes.len() as u32, HEADERS.len() as u16 - 1)?;
     }
@@ -176,6 +211,7 @@ mod tests {
             .save(&usage, folder, &output, false)
             .unwrap();
         let result = std::fs::read_to_string(&output).unwrap();
+        assert!(result.contains(",4096,Measured\r\n"));
         assert!(result.starts_with('\u{feff}'));
         assert!(result.contains(&format!("\"report, draft.txt\",File,{bytes},")));
         let mut escaped = Vec::new();

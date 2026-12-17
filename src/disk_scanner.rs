@@ -2,6 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -42,10 +43,14 @@ impl Identity {
                 inode: metadata.ino(),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = metadata;
-            Self::default()
+            use std::os::windows::fs::MetadataExt;
+            // Directory enumeration supplies timestamps without opening every file.
+            Self {
+                device: 0,
+                inode: metadata.creation_time(),
+            }
         }
     }
 }
@@ -53,6 +58,7 @@ impl Identity {
 pub struct Node {
     pub name: OsString,
     pub size: u64,
+    pub logical: u64,
     pub kind: Kind,
     pub identity: Identity,
     pub hidden: bool,
@@ -70,6 +76,8 @@ pub struct DiskUsage {
     pub unreadable: usize,
     pub skipped_volumes: usize,
     pub elapsed: Duration,
+    pub has_logical: bool,
+    pub space: Option<(u64, u64)>,
 }
 
 impl DiskUsage {
@@ -90,6 +98,17 @@ impl DiskUsage {
         path
     }
 
+    // Siblings are sorted by size. Resolve only the directories on this path.
+    pub fn find(&self, path: &Path) -> Option<NodeId> {
+        path.strip_prefix(&self.root)
+            .ok()?
+            .iter()
+            .try_fold(0, |id, name| {
+                self.children(id)
+                    .find(|&child| self.nodes[child].name == name)
+            })
+    }
+
     pub fn size(&self) -> u64 {
         self.nodes[0].size
     }
@@ -101,6 +120,52 @@ pub struct Volume {
     pub detail: String,
     pub space: Option<(u64, u64)>,
     pub system: bool,
+}
+
+#[cfg(unix)]
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // statvfs initializes the output struct only on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let (unit, blocks, available) = (
+        stat.f_frsize as u64,
+        stat.f_blocks as u64,
+        stat.f_bavail as u64,
+    );
+    let total = blocks.saturating_mul(unit);
+    (total > 0).then_some((total, available.min(blocks).saturating_mul(unit)))
+}
+
+#[cfg(windows)]
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let dir: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut total, mut available) = (0, 0);
+    // The directory is NUL-terminated and both outputs live for the entire call.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            dir.as_ptr(),
+            &mut available,
+            &mut total,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && total > 0).then_some((total, available.min(total)))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -126,12 +191,13 @@ impl ScanControl {
 struct Entry {
     name: OsString,
     size: u64,
+    logical: u64,
     identity: Identity,
     kind: Kind,
     hidden: bool,
     complete: bool,
     links: u32,
-    directory: Option<usize>,
+    directory: Option<NonZeroUsize>,
 }
 
 impl Entry {
@@ -144,6 +210,7 @@ impl Entry {
             hidden,
             complete: matches!(kind, Kind::Folder | Kind::File),
             size: 0,
+            logical: 0,
             links: 1,
             directory: None,
         }
@@ -153,6 +220,7 @@ impl Entry {
         Node {
             name: self.name,
             size: self.size,
+            logical: self.logical,
             kind: self.kind,
             identity: self.identity,
             hidden: self.hidden,
@@ -187,7 +255,7 @@ struct Scan<'a> {
     control: &'a ScanControl,
     queue: Mutex<Queue>,
     ready: Condvar,
-    hard_links: Mutex<HashSet<Identity>>,
+    has_links: AtomicBool,
 }
 
 impl Scan<'_> {
@@ -196,6 +264,7 @@ impl Scan<'_> {
         let _local_io = macos::LocalIo::enter();
         let mut directories = Vec::new();
         let mut reader = DirectoryReader::default();
+        let mut jobs = Vec::new();
         loop {
             let job = {
                 let mut queue = self.queue.lock().unwrap();
@@ -230,31 +299,31 @@ impl Scan<'_> {
                 .visited
                 .fetch_add(directory.entries.len(), Relaxed);
 
-            for entry in &mut directory.entries {
-                if entry.links > 1
-                    && entry.identity.inode != 0
-                    && !self.hard_links.lock().unwrap().insert(entry.identity)
-                {
-                    entry.size = 0;
+            // Build paths and sort independent leaf directories off the shared queue lock.
+            let mut has_links = false;
+            for (index, entry) in directory.entries.iter().enumerate() {
+                has_links |= entry.links > 1;
+                if entry.kind == Kind::Folder {
+                    jobs.push((index, job.path.join(&entry.name)));
                 }
             }
-
-            let jobs = directory
-                .entries
-                .iter_mut()
-                .filter(|entry| entry.kind == Kind::Folder)
-                .map(|entry| (job.path.join(&entry.name), entry));
+            if has_links {
+                self.has_links.store(true, Relaxed);
+            } else if jobs.is_empty() {
+                sort_entries(&mut directory.entries);
+            }
             let mut queue = self.queue.lock().unwrap();
             if self.control.cancelled.load(Relaxed) {
                 self.ready.notify_all();
                 self.control.check()?;
             }
             let was_empty = queue.jobs.is_empty();
-            for (path, entry) in jobs {
+            for (index, path) in jobs.drain(..) {
+                let entry = &mut directory.entries[index];
                 let id = queue.next;
                 queue.next += 1;
                 queue.pending += 1;
-                entry.directory = Some(id);
+                entry.directory = NonZeroUsize::new(id);
                 queue.jobs.push_back(Job {
                     id,
                     path,
@@ -269,6 +338,15 @@ impl Scan<'_> {
             directories.push((job.id, directory));
         }
     }
+}
+
+fn sort_entries(entries: &mut [Entry]) {
+    entries.sort_unstable_by(|left, right| {
+        right
+            .size
+            .cmp(&left.size)
+            .then_with(|| left.name.cmp(&right.name))
+    });
 }
 
 pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
@@ -296,7 +374,7 @@ pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
             next: 1,
         }),
         ready: Condvar::new(),
-        hard_links: Mutex::new(HashSet::new()),
+        has_links: AtomicBool::new(false),
     };
     let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get().min(6));
     let results = std::thread::scope(|scope| {
@@ -324,7 +402,27 @@ pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
             directories[index] = Some(directory);
         }
     }
+    // Walk in directory enumeration order so worker scheduling cannot change
+    // which folder receives the allocated bytes of a hard-linked file.
+    if scan.has_links.load(Relaxed) {
+        let mut seen = HashSet::new();
+        let mut order = vec![0usize];
+        while let Some(index) = order.pop() {
+            control.check()?;
+            for entry in &mut directories[index].as_mut().unwrap().entries {
+                if let Some(child) = entry.directory {
+                    order.push(child.get());
+                } else if entry.links > 1
+                    && entry.identity.inode != 0
+                    && !seen.insert(entry.identity)
+                {
+                    entry.size = 0;
+                }
+            }
+        }
+    }
     let mut totals = vec![0_u64; directory_count];
+    let mut logical = vec![0_u64; directory_count];
     let mut complete = vec![true; directory_count];
     let (mut files, mut unreadable, mut skipped_volumes) = (0, 0, 0);
     for index in (0..directory_count).rev() {
@@ -333,8 +431,12 @@ pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
         let directory = remaining[index].as_mut().unwrap();
         unreadable += directory.unreadable;
         complete[index] = directory.unreadable == 0 && directory.kind == Kind::Folder;
+        let mut needs_sort = false;
         for entry in &mut directory.entries {
+            needs_sort |= entry.links > 1 || entry.directory.is_some();
             if let Some(child) = entry.directory {
+                let child = child.get();
+                entry.logical = logical[child];
                 entry.size = totals[child];
                 entry.complete = complete[child];
                 entry.kind = current[child - index - 1].as_ref().unwrap().kind;
@@ -343,13 +445,11 @@ pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
             files += usize::from(entry.kind == Kind::File);
             skipped_volumes += usize::from(entry.kind == Kind::OtherVolume);
             totals[index] = totals[index].saturating_add(entry.size);
+            logical[index] = logical[index].saturating_add(entry.logical);
         }
-        directory.entries.sort_unstable_by(|left, right| {
-            right
-                .size
-                .cmp(&left.size)
-                .then_with(|| left.name.cmp(&right.name))
-        });
+        if needs_sort {
+            sort_entries(&mut directory.entries);
+        }
     }
 
     let mut root_node = Entry::new(
@@ -359,6 +459,7 @@ pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
     )
     .node(0);
     root_node.size = totals[0];
+    root_node.logical = logical[0];
     root_node.complete = complete[0];
     let mut nodes = Vec::with_capacity(control.visited.load(Relaxed) + 1);
     nodes.push(root_node);
@@ -370,13 +471,14 @@ pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
         nodes[parent].child_count = entries.len();
         for entry in entries {
             if let Some(child) = entry.directory {
-                pending.push((nodes.len(), child));
+                pending.push((nodes.len(), child.get()));
             }
             nodes.push(entry.node(parent));
         }
     }
 
     Ok(DiskUsage {
+        space: disk_space(&root),
         root,
         nodes,
         files,
@@ -384,6 +486,7 @@ pub fn scan(path: &Path, control: &ScanControl) -> io::Result<DiskUsage> {
         unreadable,
         skipped_volumes,
         elapsed: start.elapsed(),
+        has_logical: true,
     })
 }
 
@@ -434,6 +537,18 @@ fn read_portable(job: &Job, control: &ScanControl) -> io::Result<Directory> {
         let entry = match item.metadata() {
             Ok(metadata) => {
                 let identity = Identity::of(&metadata);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        directory
+                            .entries
+                            .push(Entry::new(name, Kind::Unreadable, identity));
+                        directory.unreadable += 1;
+                        continue;
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 {
                     use std::os::macos::fs::MetadataExt;
@@ -451,6 +566,7 @@ fn read_portable(job: &Job, control: &ScanControl) -> io::Result<Directory> {
                     Entry::new(name, Kind::Folder, identity)
                 } else if metadata.is_file() {
                     let mut entry = Entry::new(name, Kind::File, identity);
+                    entry.logical = metadata.len();
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::MetadataExt;
@@ -567,6 +683,54 @@ pub mod tests {
         assert_eq!(usage.folders, 1);
         assert_eq!(usage.size(), expected);
         assert_eq!(usage.children(0).len(), 2);
+        assert_eq!(usage.nodes[0].logical, 32768);
+        assert_eq!(usage.nodes[2].logical, 16384);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_sizes_match_file_stats_even_for_sparse_empty_and_hidden_files() {
+        use std::os::unix::fs::MetadataExt;
+        let fixture = Fixture::new();
+        let first = fixture.write("data/.small", 7);
+        let second = fixture.write("data/subfolder/other", 4097);
+        fixture.write("empty", 0);
+        let sparse = fs::File::create(fixture.0.join("data/sparse")).unwrap();
+        sparse.set_len(1 << 28).unwrap();
+        let usage = scan(&fixture.0, &ScanControl::default()).unwrap();
+        let data = usage.find(&fixture.0.join("data")).unwrap();
+        let sub = usage.find(&fixture.0.join("data/subfolder")).unwrap();
+        assert_eq!(usage.nodes[sub].size, second);
+        assert_eq!(
+            usage.nodes[data].size,
+            first + second + sparse.metadata().unwrap().blocks() * 512
+        );
+        assert_eq!(usage.nodes[data].logical, 7 + 4097 + (1 << 28));
+        assert_eq!(usage.size(), usage.nodes[data].size);
+        assert_eq!(usage.nodes[0].logical, usage.nodes[data].logical);
+        let (capacity, free) = usage.space.unwrap();
+        assert!(capacity > 0 && free <= capacity);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stable_hard_link_attribution_across_parallel_scans() {
+        let fixture = Fixture::new();
+        let bytes = fixture.write("left/content", 8192);
+        fs::create_dir(fixture.0.join("right")).unwrap();
+        fs::hard_link(
+            fixture.0.join("left/content"),
+            fixture.0.join("right/content"),
+        )
+        .unwrap();
+        let mut owner = None;
+        for _ in 0..8 {
+            let usage = scan(&fixture.0, &ScanControl::default()).unwrap();
+            assert_eq!(usage.size(), bytes);
+            assert_eq!(usage.nodes[0].logical, 16384);
+            let first = usage.path(1);
+            assert_eq!(owner.get_or_insert(first.clone()), &first);
+        }
     }
 
     #[test]

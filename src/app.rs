@@ -34,6 +34,9 @@ pub struct ScanJob {
 
 #[derive(Clone)]
 pub struct Collected {
+    pub id: NodeId,
+    pub complete: bool,
+    logical: Option<u64>,
     pub path: PathBuf,
     pub size: u64,
     kind: Kind,
@@ -42,7 +45,7 @@ pub struct Collected {
 
 struct CleanupJob {
     preview: bool,
-    receiver: mpsc::Receiver<(usize, Vec<String>)>,
+    receiver: mpsc::Receiver<(Vec<NodeId>, Vec<String>)>,
 }
 
 struct ExportJob {
@@ -349,7 +352,8 @@ impl DiskAnalyzerApp {
         }
         if let Some(job) = &self.cleanup {
             match job.receiver.try_recv() {
-                Ok((count, errors)) => {
+                Ok((processed, errors)) => {
+                    let count = processed.len();
                     let preview = job.preview;
                     self.cleanup = None;
                     let mut message = if preview {
@@ -364,6 +368,8 @@ impl DiskAnalyzerApp {
                         ));
                     }
                     if !preview && count > 0 {
+                        self.collection
+                            .retain(|item| processed.binary_search(&item.id).is_err());
                         self.cached_snapshot = true;
                         if let Some(snapshot) = &self.snapshot {
                             self.start_scan(snapshot.root.clone(), ctx);
@@ -394,6 +400,33 @@ impl DiskAnalyzerApp {
         self.scan = None;
         match result {
             Ok(snapshot) if !cancelled => {
+                // Never transfer a mark across scans by index. Indices change with size order.
+                let refreshing = !restoring
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|old| old.root == snapshot.root);
+                let mut focus = 0;
+                if let Some(old) = self.snapshot.as_ref().filter(|_| refreshing) {
+                    let mut path = old.path(self.focus());
+                    loop {
+                        if let Some(id) = snapshot
+                            .find(&path)
+                            .filter(|&id| snapshot.nodes[id].kind == Kind::Folder)
+                        {
+                            focus = id;
+                            break;
+                        }
+                        if path == snapshot.root || !path.pop() {
+                            break;
+                        }
+                    }
+                }
+                let marked = if refreshing {
+                    std::mem::take(&mut self.collection)
+                } else {
+                    Vec::new()
+                };
                 let snapshot = Arc::new(snapshot);
                 self.last_scan = Some(Summary::from_usage(&snapshot));
                 self.cached_snapshot = restoring;
@@ -407,9 +440,41 @@ impl DiskAnalyzerApp {
                 self.history
                     .retain(|page| !matches!(page, Page::Map { .. }));
                 self.history_index = self.history.len() - 1;
-                self.navigate(ROOT_MAP);
+                self.go_to(focus);
                 self.collection.clear();
+                self.confirm_open = false;
                 self.collector_open = false;
+                if !marked.is_empty() {
+                    let previous_status = self.status.take();
+                    let before = marked.len();
+                    for item in marked {
+                        if let Some(id) = self.snapshot.as_ref().unwrap().find(&item.path) {
+                            let node = &self.snapshot.as_ref().unwrap().nodes[id];
+                            if node.kind == item.kind
+                                && (!item.complete
+                                    || node.size == item.size
+                                        && item.logical.is_none_or(|bytes| node.logical == bytes))
+                                && (item.identity == Identity::default()
+                                    || item.identity == node.identity)
+                            {
+                                self.collect(id);
+                            }
+                        }
+                    }
+                    self.collector_open = !self.collection.is_empty();
+                    let skipped = before - self.collection.len();
+                    self.status = previous_status.or_else(|| {
+                        let message = if skipped > 0 {
+                            format!("Removed {skipped} changed or missing marks. Review the refreshed results.")
+                        } else {
+                            "Scan refreshed. Review the marked paths and sizes before moving anything.".into()
+                        };
+                        Some((message, skipped > 0))
+                    });
+                }
+                if !restoring {
+                    self.refresh_volumes(ctx);
+                }
                 self.generation = self.generation.wrapping_add(1);
             }
             Ok(_) => self.status = Some(("Scan cancelled.".into(), false)),
@@ -508,11 +573,10 @@ impl DiskAnalyzerApp {
     }
 
     pub fn toggle_mark(&mut self, id: NodeId) {
-        let Some(snapshot) = &self.snapshot else {
+        if self.busy() || self.confirm_open {
             return;
-        };
-        let path = snapshot.path(id);
-        if let Some(index) = self.collection.iter().position(|item| item.path == path) {
+        }
+        if let Some(index) = self.collection.iter().position(|item| item.id == id) {
             self.collection.remove(index);
         } else {
             self.collect(id);
@@ -520,11 +584,7 @@ impl DiskAnalyzerApp {
     }
 
     pub fn collect(&mut self, id: NodeId) {
-        if self.cached_snapshot {
-            self.status = Some((
-                "Rescan to verify items before marking them for deletion.".into(),
-                true,
-            ));
+        if self.busy() || self.confirm_open {
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -535,13 +595,6 @@ impl DiskAnalyzerApp {
             return;
         }
         let path = snapshot.path(id);
-        if !node.complete {
-            self.status = Some((
-                "This folder contains unmeasured entries or volume boundaries.".into(),
-                true,
-            ));
-            return;
-        }
         if protected(&path) {
             self.status = Some((
                 "This system location is protected from cleanup.".into(),
@@ -558,6 +611,9 @@ impl DiskAnalyzerApp {
         }
         self.collection.retain(|item| !item.path.starts_with(&path));
         self.collection.push(Collected {
+            id,
+            complete: node.complete,
+            logical: snapshot.has_logical.then_some(node.logical),
             path,
             size: node.size,
             identity: node.identity,
@@ -566,8 +622,18 @@ impl DiskAnalyzerApp {
         self.status = None;
     }
 
+    pub fn needs_refresh(&self) -> bool {
+        self.cached_snapshot || self.collection.iter().any(|item| !item.complete)
+    }
+
+    pub fn rescan(&mut self, ctx: &egui::Context) {
+        if let Some(snapshot) = &self.snapshot {
+            self.start_scan(snapshot.root.clone(), ctx);
+        }
+    }
+
     pub fn can_clean(&self) -> bool {
-        !self.busy() && !self.cached_snapshot && !self.collection.is_empty()
+        !self.busy() && !self.needs_refresh() && !self.collection.is_empty()
     }
 
     pub fn preview_cleanup(&mut self, ctx: &egui::Context) {
@@ -587,17 +653,12 @@ impl DiskAnalyzerApp {
     }
 
     fn run_cleanup(&mut self, ctx: &egui::Context, preview: bool) {
-        let items = if preview {
-            self.collection.clone()
-        } else {
-            self.confirm_open = false;
-            self.collector_open = false;
-            std::mem::take(&mut self.collection)
-        };
+        self.confirm_open = false;
+        let items = self.collection.clone();
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut moved = 0;
+            let mut moved = Vec::new();
             let mut errors = Vec::new();
             #[cfg(target_os = "macos")]
             let trash = {
@@ -617,7 +678,7 @@ impl DiskAnalyzerApp {
                     }
                 });
                 match result {
-                    Ok(()) => moved += 1,
+                    Ok(()) => moved.push(item.id),
                     Err(error) => errors.push(format!(
                         "{} · {error}",
                         disk_scanner::display_name(
@@ -626,6 +687,7 @@ impl DiskAnalyzerApp {
                     )),
                 }
             }
+            moved.sort_unstable();
             let _ = sender.send((moved, errors));
             ctx.request_repaint();
         });
@@ -687,8 +749,8 @@ impl DiskAnalyzerApp {
     }
 }
 
-fn protected(path: &Path) -> bool {
-    if path.parent().is_none() {
+pub(crate) fn protected(path: &Path) -> bool {
+    if path.parent().is_none() || !path.is_absolute() {
         return true;
     }
     #[cfg(target_os = "macos")]
@@ -702,6 +764,12 @@ fn protected(path: &Path) -> bool {
             {
                 return true;
             }
+        }
+        if ["/Users", "/Volumes", "/private", "/private/var"]
+            .iter()
+            .any(|dir| path == Path::new(dir))
+        {
+            return true;
         }
         if path.starts_with("/System") {
             return !path.starts_with("/System/Volumes/Data/Users")
@@ -721,15 +789,72 @@ fn protected(path: &Path) -> bool {
         .any(|prefix| path.starts_with(prefix))
     }
     #[cfg(not(target_os = "macos"))]
-    false
+    {
+        if ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .any(|home| path == Path::new(&home))
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        if [
+            "/bin",
+            "/sbin",
+            "/boot",
+            "/dev",
+            "/etc",
+            "/proc",
+            "/sys",
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/run/systemd",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+        {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let plain = |path: &Path| {
+                path.to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_lowercase()
+            };
+            let target = plain(path);
+            for dir in [
+                "SystemRoot",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "ProgramData",
+            ]
+            .iter()
+            .filter_map(std::env::var_os)
+            {
+                if Path::new(&target).starts_with(plain(Path::new(&dir))) {
+                    return true;
+                }
+            }
+            if std::env::var_os("USERPROFILE").is_some_and(|home| target == plain(Path::new(&home)))
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 fn verify_target(item: &Collected) -> io::Result<()> {
     let path = &item.path;
     let metadata = std::fs::symlink_metadata(path)?;
-    if protected(path)
+    if !item.complete
+        || item.identity == Identity::default()
+        || protected(path)
         || std::fs::canonicalize(path)? != *path
         || Identity::of(&metadata) != item.identity
+        || (metadata.is_file() && item.logical.is_some_and(|bytes| bytes != metadata.len()))
         || !(item.kind == Kind::Folder && metadata.is_dir()
             || item.kind == Kind::File && metadata.is_file())
     {
@@ -789,6 +914,9 @@ mod tests {
         let path = fixture.0.join("target");
         let metadata = std::fs::symlink_metadata(&path).unwrap();
         let item = Collected {
+            id: 1,
+            complete: true,
+            logical: Some(8192),
             path: path.clone(),
             size: 8192,
             kind: Kind::File,
@@ -798,6 +926,56 @@ mod tests {
         std::fs::rename(&path, fixture.0.join("original")).unwrap();
         fixture.write("target", 8192);
         assert!(verify_target(&item).is_err());
+    }
+
+    #[test]
+    fn partial_marks_cannot_move_and_changed_items_drop_on_refresh() {
+        let fixture = Fixture::new();
+        fixture.write("folder/file", 8192);
+        let ctx = egui::Context::default();
+        let mut app = DiskAnalyzerApp::new(&ctx, None);
+        let mut usage = disk_scanner::scan(&fixture.0, &ScanControl::default()).unwrap();
+        usage.nodes[1].complete = false;
+        app.snapshot = Some(Arc::new(usage));
+        app.go_to(0);
+        app.toggle_mark(1);
+        assert_eq!(app.collection.len(), 1);
+        assert!(!app.can_clean());
+        assert!(verify_target(&app.collection[0]).is_err());
+        app.request_cleanup();
+        assert!(!app.confirm_open);
+        app.toggle_mark(1);
+        app.toggle_mark(2);
+        fixture.write("folder/file", 8200);
+        assert!(verify_target(&app.collection[0]).is_err());
+        app.rescan(&ctx);
+        finish_job(&mut app, &ctx);
+        assert!(app.collection.is_empty());
+        assert!(fixture.0.join("folder/file").is_file());
+    }
+
+    #[test]
+    fn folder_confirmation_is_required_and_cancellable() {
+        let fixture = Fixture::new();
+        fixture.write("folder/nested/file", 8192);
+        let ctx = egui::Context::default();
+        let mut app = DiskAnalyzerApp::new(&ctx, None);
+        app.snapshot = Some(Arc::new(
+            disk_scanner::scan(&fixture.0, &ScanControl::default()).unwrap(),
+        ));
+        app.go_to(0);
+        app.toggle_mark(1);
+        app.cleanup(&ctx);
+        assert!(!app.busy());
+        verify_target(&app.collection[0]).unwrap();
+        app.request_cleanup();
+        assert!(app.confirm_open);
+        app.toggle_mark(1);
+        assert_eq!(app.collection.len(), 1);
+        app.confirm_open = false;
+        app.cleanup(&ctx);
+        assert!(!app.busy());
+        assert!(fixture.0.join("folder/nested/file").exists());
     }
 
     #[test]
@@ -857,8 +1035,18 @@ mod tests {
         finish_job(&mut reopened, &ctx);
         assert_eq!(reopened.page(), ROOT_MAP);
         assert!(reopened.cached_snapshot);
-        reopened.toggle_mark(1);
-        assert!(reopened.collection.is_empty());
+        reopened.go_to(1);
+        reopened.toggle_mark(2);
+        assert_eq!(reopened.collection.len(), 1);
+        reopened.request_cleanup();
+        assert!(!reopened.confirm_open);
+        reopened.rescan(&ctx);
+        finish_job(&mut reopened, &ctx);
+        assert_eq!(reopened.focus(), 1);
+        assert!(!reopened.cached_snapshot);
+        assert!(reopened.can_clean() && reopened.collector_open);
+        verify_target(&reopened.collection[0]).unwrap();
+        assert!(fixture.0.join("folder/subfolder/file.txt").exists());
     }
 
     #[test]

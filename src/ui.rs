@@ -1,4 +1,4 @@
-use crate::app::{Collected, DiskAnalyzerApp, Page};
+use crate::app::{protected, Collected, DiskAnalyzerApp, Page};
 use crate::chart::{self, Target};
 use crate::disk_scanner::{display_name, DiskUsage, Kind, NodeId};
 use crate::export::ExportFormat;
@@ -105,6 +105,8 @@ enum Action {
     Open(Target),
     Reveal(NodeId),
     ToggleMark(NodeId),
+    Rescan,
+    ParentScan,
     Export(ExportFormat),
 }
 
@@ -241,9 +243,7 @@ fn toolbar(app: &mut DiskAnalyzerApp, ctx: &egui::Context) {
                             .add_enabled(!app.busy(), egui::Button::new("Rescan"))
                             .clicked()
                         {
-                            if let Some(snapshot) = &app.snapshot {
-                                app.start_scan(snapshot.root.clone(), ctx);
-                            }
+                            app.rescan(ctx);
                         }
                     }
                 });
@@ -713,7 +713,7 @@ fn workspace(app: &mut DiskAnalyzerApp, ui: &mut egui::Ui) {
     let rect = ui
         .available_rect_before_wrap()
         .shrink2(egui::vec2(16.0, 12.0));
-    let side_width = (rect.width() * 0.41).clamp(325.0, 485.0);
+    let side_width = (rect.width() * 0.46).clamp(365.0, 610.0);
     let split = rect.right() - side_width;
     let map_rect = Rect::from_min_max(rect.min, Pos2::new(split - 8.0, rect.bottom()));
     let chart_rect = map_rect.shrink2(egui::vec2(12.0, 29.0));
@@ -730,7 +730,11 @@ fn workspace(app: &mut DiskAnalyzerApp, ui: &mut egui::Ui) {
     ui.painter().text(
         map_rect.left_top() + egui::vec2(17.0, 14.0),
         Align2::LEFT_TOP,
-        "STORAGE MAP",
+        if cfg!(windows) {
+            "FILE SIZE"
+        } else {
+            "SIZE ON DISK"
+        },
         FontId::proportional(12.0),
         colors.muted,
     );
@@ -741,6 +745,31 @@ fn workspace(app: &mut DiskAnalyzerApp, ui: &mut egui::Ui) {
         FontId::proportional(12.0),
         colors.muted,
     );
+    let disk = snapshot.space.or_else(|| {
+        app.volumes
+            .iter()
+            .find(|v| v.path == snapshot.root)
+            .and_then(|v| v.space)
+    });
+    if let Some((total, free)) = disk {
+        let label = if map_rect.width() >= 460.0 {
+            format!(
+                "Disk  ·  {} used   /   {} total   ·   {} free",
+                size(total.saturating_sub(free)),
+                size(total),
+                size(free)
+            )
+        } else {
+            format!("{} free of {}", size(free), size(total))
+        };
+        ui.painter().text(
+            map_rect.right_top() + egui::vec2(-17.0, 14.0),
+            Align2::RIGHT_TOP,
+            label,
+            FontId::proportional(12.0),
+            colors.muted,
+        );
+    }
     let map = ui.interact(
         map_rect,
         ui.id().with(("disk_map", app.generation, focus)),
@@ -777,7 +806,7 @@ fn workspace(app: &mut DiskAnalyzerApp, ui: &mut egui::Ui) {
     if map.secondary_clicked() || map.context_menu_opened() {
         if let Some(id) = ui.data(|data| data.get_temp::<NodeId>(menu_id)) {
             map.context_menu(|ui| {
-                let next = item_menu(ui, snapshot, &app.collection, app.cached_snapshot, id);
+                let next = item_menu(ui, snapshot, &app.collection, id);
                 if !matches!(next, Action::None) {
                     action = next;
                 }
@@ -806,7 +835,6 @@ fn workspace(app: &mut DiskAnalyzerApp, ui: &mut egui::Ui) {
                     smaller,
                     selected,
                     chart_target: target,
-                    smaller_objects: app.chart.smaller_objects(focus),
                     generation: app.generation,
                     volume_name,
                     collection: &app.collection,
@@ -863,7 +891,11 @@ fn workspace(app: &mut DiskAnalyzerApp, ui: &mut egui::Ui) {
         painter.text(
             center + egui::vec2(0.0, app.chart.hub + 26.0),
             Align2::CENTER_CENTER,
-            "No allocated file data in this folder",
+            if snapshot.has_logical && !snapshot.nodes[focus].complete {
+                "No measurable file data"
+            } else {
+                "No file space used in this folder"
+            },
             FontId::proportional(14.0),
             colors.muted,
         );
@@ -896,6 +928,12 @@ fn workspace(app: &mut DiskAnalyzerApp, ui: &mut egui::Ui) {
         }
         Action::Reveal(id) => app.reveal(id, ui.ctx()),
         Action::ToggleMark(id) => app.toggle_mark(id),
+        Action::Rescan => app.rescan(ui.ctx()),
+        Action::ParentScan => {
+            if let Some(parent) = snapshot.root.parent() {
+                app.start_scan(parent.to_path_buf(), ui.ctx());
+            }
+        }
         Action::Export(format) => app.export_folder(focus, format, ui.ctx()),
     }
 }
@@ -922,7 +960,6 @@ struct View<'a> {
     smaller: Option<NodeId>,
     selected: Option<NodeId>,
     chart_target: Option<Target>,
-    smaller_objects: Option<NodeId>,
     generation: u64,
     volume_name: Option<&'a str>,
     collection: &'a [Collected],
@@ -942,7 +979,6 @@ fn contents(
         smaller,
         selected,
         chart_target,
-        smaller_objects,
         generation,
         volume_name,
         collection,
@@ -986,7 +1022,13 @@ fn contents(
             },
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(size(heading_size)).size(17.0));
+            ui.label(
+                RichText::new(size(heading_size))
+                    .size(17.0)
+                    .color(colors.accent)
+                    .strong(),
+            )
+            .on_hover_text(format!("{heading_size} bytes"));
         });
     });
     ui.horizontal(|ui| {
@@ -1003,7 +1045,22 @@ fn contents(
                 ),
             }
         } else {
-            format!("{} items  ·  Allocated file space", range.end - start)
+            let basis = if cfg!(windows) {
+                "File size"
+            } else {
+                "Size on disk"
+            };
+            let mut summary = format!("{} items   ·   {basis}", range.end - start);
+            if snapshot.has_logical && !cfg!(windows) && smaller.is_none() {
+                summary.push_str(&format!(
+                    "   ·   {} file size",
+                    size(snapshot.nodes[focus].logical)
+                ));
+            }
+            if snapshot.has_logical && !snapshot.nodes[focus].complete {
+                summary.push_str("   ·   Partial");
+            }
+            summary
         };
         ui.add(
             egui::Label::new(RichText::new(summary).size(11.5).color(colors.muted)).truncate(true),
@@ -1014,17 +1071,39 @@ fn contents(
         if ui.button(finder_label(Kind::Folder)).clicked() {
             action = Action::Reveal(focus);
         }
-        if focus != 0 {
+        if focus != 0 && smaller.is_none() {
             let mark = mark_status(snapshot, collection, focus);
-            let label = if mark == Mark::Direct {
-                "Unmark folder"
-            } else {
-                "Mark folder for deletion"
+            let label = match mark {
+                Mark::Direct => "Unmark folder",
+                Mark::Inherited => "Parent marked",
+                Mark::Clear => "Mark folder",
             };
-            let enabled = !cached && snapshot.nodes[focus].complete && mark != Mark::Inherited;
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            let locked = protected(&snapshot.path(focus));
+            let response = ui.add_enabled(
+                !locked && mark != Mark::Inherited,
+                egui::Button::new(label).selected(mark != Mark::Clear),
+            );
+            if response.clicked() {
                 action = Action::ToggleMark(focus);
             }
+            response.on_hover_text(if locked {
+                "Protected location"
+            } else {
+                "Mark this entire folder for cleanup, including subfolders"
+            });
+        } else if focus == 0
+            && smaller.is_none()
+            && volume_name.is_none()
+            && snapshot.root.parent().is_some()
+            && !protected(&snapshot.root)
+            && ui
+                .button("Scan parent")
+                .on_hover_text(
+                    "To mark this folder itself, scan its parent and mark it in the list.",
+                )
+                .clicked()
+        {
+            action = Action::ParentScan;
         }
         let menu = ui
             .add_enabled_ui(!exporting, |ui| {
@@ -1060,11 +1139,16 @@ fn contents(
             .on_hover_text("Export all items in this folder");
     });
     if cached {
-        ui.label(
-            RichText::new("Saved result · Rescan to verify items for cleanup.")
-                .size(11.5)
-                .color(colors.warning),
-        );
+        ui.horizontal(|ui| {
+            if ui.small_button("Refresh scan").clicked() {
+                action = Action::Rescan;
+            }
+            ui.label(
+                RichText::new("Saved scan · Mark now, verify before Trash")
+                    .size(11.5)
+                    .color(colors.warning),
+            );
+        });
     }
     ui.add_space(7.0);
     let changed = ui
@@ -1141,8 +1225,8 @@ fn contents(
     let font = FontId::proportional(10.5);
     for (x, label, align) in [
         (header.left() + 36.0, "NAME", Align2::LEFT_CENTER),
-        (header.right() - 52.0, "SIZE", Align2::RIGHT_CENTER),
-        (header.right() - 21.0, "MARK", Align2::CENTER_CENTER),
+        (header.right() - 76.0, "SIZE", Align2::RIGHT_CENTER),
+        (header.right() - 35.0, "MARK", Align2::CENTER_CENTER),
     ] {
         ui.painter().text(
             Pos2::new(x, header.center().y),
@@ -1153,22 +1237,11 @@ fn contents(
         );
     }
 
-    // Keep unreadable and zero-byte items visible beyond the positive-size group.
-    let group = smaller_objects
-        .filter(|_| smaller.is_none() && !filtered)
-        .map(|first| {
-            let end =
-                range.start + snapshot.nodes[range.clone()].partition_point(|node| node.size > 0);
-            first..end
-        });
+    // Chart groups stay compact. The virtualized list always exposes each real entry.
     let total_rows = if filtered {
         filter.matches.len()
     } else {
-        range.end
-            - start
-            - group
-                .as_ref()
-                .map_or(0, |range| range.len().saturating_sub(1))
+        range.end - start
     };
     let mut hover = None;
     if total_rows == 0 {
@@ -1182,61 +1255,21 @@ fn contents(
     egui::ScrollArea::vertical()
         .id_source(("contents", generation, focus, start, filtered))
         .auto_shrink([false; 2])
-        .show_rows(ui, 23.0, total_rows, |ui, rows| {
+        .show_rows(ui, 32.0, total_rows, |ui, rows| {
             for index in rows {
-                let mut id = if filtered {
+                let id = if filtered {
                     filter.matches[index]
                 } else {
                     start + index
                 };
-                if let Some(group) = &group {
-                    if id == group.start {
-                        let target = Target::Smaller {
-                            parent: focus,
-                            first: id,
-                        };
-                        let (rect, row) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width() - 1.0, 23.0),
-                            egui::Sense::click(),
-                        );
-                        row.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::WidgetType::Button, "Smaller objects")
-                        });
-                        if row.hovered() || chart_target == Some(target) || row.has_focus() {
-                            ui.painter().rect_filled(rect, 4.0, colors.hover);
-                        }
-                        if row.hovered() {
-                            hover = Some(target);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if row.clicked() {
-                            action = Action::Open(target);
-                        }
-                        paint_row(
-                            ui,
-                            Rect::from_min_max(
-                                rect.min,
-                                Pos2::new(rect.right() - 43.0, rect.bottom()),
-                            ),
-                            chart::SMALL,
-                            "Smaller objects…",
-                            &size(target_size(snapshot, target)),
-                            colors.muted,
-                        );
-                        continue;
-                    }
-                    if id > group.start {
-                        id += group.len().saturating_sub(1);
-                    }
-                }
                 let node = &snapshot.nodes[id];
                 let target = Target::Node(id);
                 let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width() - 1.0, 23.0),
+                    egui::vec2(ui.available_width() - 1.0, 32.0),
                     egui::Sense::hover(),
                 );
                 let content_rect =
-                    Rect::from_min_max(rect.min, Pos2::new(rect.right() - 43.0, rect.bottom()));
+                    Rect::from_min_max(rect.min, Pos2::new(rect.right() - 68.0, rect.bottom()));
                 let row = ui.interact(
                     content_rect,
                     ui.id().with(("entry", id)),
@@ -1257,7 +1290,9 @@ fn contents(
                 if active || mark != Mark::Clear {
                     ui.painter().rect_filled(rect, 4.0, colors.hover);
                 }
+                let partial = snapshot.has_logical && !node.complete && node.kind == Kind::Folder;
                 let suffix = match node.kind {
+                    Kind::Folder if partial => format!("≥ {}", size(node.size)),
                     Kind::Unreadable => "Unavailable".into(),
                     Kind::OtherVolume => "Separate volume".into(),
                     _ => size(node.size),
@@ -1270,10 +1305,10 @@ fn contents(
                 paint_row(
                     ui,
                     content_rect,
-                    chart::row_color(node.kind, id - range.start),
+                    (node.kind, chart::row_color(node.kind, id - range.start)),
                     &label,
                     &suffix,
-                    if node.kind == Kind::Unreadable {
+                    if node.kind == Kind::Unreadable || partial {
                         colors.warning
                     } else {
                         colors.muted
@@ -1283,20 +1318,25 @@ fn contents(
                     row.dnd_set_drag_payload(DragItem { generation, id });
                 }
                 row.context_menu(|ui| {
-                    let next = item_menu(ui, snapshot, collection, cached, id);
+                    let next = item_menu(ui, snapshot, collection, id);
                     if !matches!(next, Action::None) {
                         action = next;
                     }
                 });
                 if row.clicked() {
-                    action = Action::Open(target);
+                    action = if ui.input(|i| i.modifiers.command) {
+                        Action::ToggleMark(id)
+                    } else {
+                        Action::Open(target)
+                    };
                 }
                 if matches!(node.kind, Kind::Folder | Kind::File) {
-                    let marker = Rect::from_center_size(
-                        Pos2::new(rect.right() - 21.0, rect.center().y),
-                        egui::vec2(28.0, 21.0),
+                    let marker = Rect::from_min_max(
+                        Pos2::new(content_rect.right() + 2.0, rect.top()),
+                        rect.max,
                     );
-                    let enabled = !cached && node.complete && mark != Mark::Inherited;
+                    let locked = protected(&snapshot.path(id));
+                    let enabled = !locked && mark != Mark::Inherited;
                     let response = ui.interact(
                         marker,
                         ui.id().with(("mark", id)),
@@ -1306,49 +1346,99 @@ fn contents(
                             egui::Sense::hover()
                         },
                     );
-                    let label = match mark {
-                        Mark::Clear => "Mark for deletion",
-                        Mark::Direct => "Unmark for deletion",
-                        Mark::Inherited => "Marked through a parent folder",
+                    let (text, label) = match mark {
+                        Mark::Clear if locked => ("Locked", "This system location is protected"),
+                        Mark::Clear => ("Mark", "Mark for cleanup"),
+                        Mark::Direct => ("Undo", "Remove from cleanup"),
+                        Mark::Inherited => ("Inside", "Included in a marked parent folder"),
                     };
-                    let square = Rect::from_center_size(marker.center(), Vec2::splat(13.0));
-                    let stroke = if mark != Mark::Clear || (enabled && response.hovered()) {
-                        colors.red
+                    let active = response.hovered() || response.has_focus();
+                    let outline = if enabled && active {
+                        colors.accent
                     } else {
                         colors.line
                     };
+                    let fill = if mark == Mark::Direct {
+                        colors.blue
+                    } else if active && enabled {
+                        colors.hover
+                    } else {
+                        colors.surface
+                    };
+                    let ink = if !enabled {
+                        colors.muted
+                    } else if mark == Mark::Direct {
+                        Color32::WHITE
+                    } else {
+                        colors.accent
+                    };
+                    let button = marker.shrink2(egui::vec2(2.0, 2.0));
                     ui.painter()
-                        .rect_stroke(square, 3.0, Stroke::new(1.2_f32, stroke));
-                    if mark != Mark::Clear {
-                        let center = square.center();
-                        ui.painter().add(egui::Shape::line(
-                            vec![
-                                center + egui::vec2(-3.5, 0.0),
-                                center + egui::vec2(-1.0, 2.5),
-                                center + egui::vec2(4.0, -2.7),
-                            ],
-                            Stroke::new(1.5_f32, colors.red),
-                        ));
+                        .rect(button, 6.0, fill, Stroke::new(1.0_f32, outline));
+                    let mut at = button.center();
+                    if enabled {
+                        let c = button.left_center() + egui::vec2(12.0, 0.0);
+                        ui.painter().rect_stroke(
+                            Rect::from_center_size(c, Vec2::splat(11.0)),
+                            2.5,
+                            Stroke::new(1.2_f32, ink),
+                        );
+                        if mark == Mark::Direct {
+                            ui.painter().add(egui::Shape::line(
+                                vec![
+                                    c + egui::vec2(-3.0, 0.0),
+                                    c + egui::vec2(-1.0, 2.0),
+                                    c + egui::vec2(3.0, -2.0),
+                                ],
+                                Stroke::new(1.5_f32, ink),
+                            ));
+                        }
+                        at.x += 8.0;
                     }
+                    ui.painter().text(
+                        at,
+                        Align2::CENTER_CENTER,
+                        text,
+                        FontId::proportional(12.0),
+                        ink,
+                    );
                     response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
+                        egui::WidgetInfo::selected(
                             egui::WidgetType::Checkbox,
-                            format!("{label}: {}", display_name(&node.name)),
+                            mark != Mark::Clear,
+                            format!("{label} · {}", display_name(&node.name)),
                         )
                     });
-                    if response.clicked() {
+                    if response.hovered() && enabled {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if response.clicked() && enabled {
                         action = Action::ToggleMark(id);
                     }
-                    response.on_hover_text(if cached {
-                        "Rescan before marking for deletion"
-                    } else if !node.complete {
-                        "This folder contains unavailable items"
-                    } else {
-                        label
-                    });
+                    response.on_hover_text(label);
                 }
                 row.on_hover_ui(|ui| {
                     ui.label(display_name(snapshot.path(id).as_os_str()));
+                    if matches!(node.kind, Kind::Folder | Kind::File) {
+                        if !cfg!(windows) {
+                            ui.label(format!("On disk   {} bytes", node.size));
+                        }
+                        if snapshot.has_logical {
+                            ui.label(format!("File size   {} bytes", node.logical));
+                        }
+                        if partial {
+                            ui.colored_label(
+                                colors.warning,
+                                "Partial size · Some items could not be measured.",
+                            );
+                        }
+                        if heading_size > 0 {
+                            ui.label(format!(
+                                "{:.2}% of this view",
+                                100.0 * node.size as f64 / heading_size as f64
+                            ));
+                        }
+                    }
                 });
             }
         });
@@ -1358,25 +1448,40 @@ fn contents(
 fn paint_row(
     ui: &egui::Ui,
     rect: Rect,
-    color: Color32,
+    (kind, color): (Kind, Color32),
     name: &str,
     detail: &str,
     detail_color: Color32,
 ) {
     let colors = Palette::get(ui.ctx());
-    ui.painter()
-        .circle_filled(Pos2::new(rect.left() + 10.0, rect.center().y), 3.1, color);
+    let center = rect.left_center() + egui::vec2(13.0, 0.0);
+    if kind == Kind::Folder {
+        ui.painter().rect_filled(
+            Rect::from_min_size(center - egui::vec2(8.0, 6.5), egui::vec2(8.0, 6.0)),
+            2.0,
+            color,
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(center + egui::vec2(0.0, 1.0), egui::vec2(16.0, 11.0)),
+            2.0,
+            color,
+        );
+    } else {
+        ui.painter().circle_filled(center, 4.0, color);
+    }
     let name_area = Rect::from_min_max(
-        Pos2::new(rect.left() + 21.0, rect.top()),
-        Pos2::new(rect.right() - 103.0, rect.bottom()),
+        Pos2::new(rect.left() + 30.0, rect.top()),
+        Pos2::new(rect.right() - 96.0, rect.bottom()),
     );
-    ui.painter().with_clip_rect(name_area).text(
-        name_area.left_center(),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(13.0),
-        colors.text,
-    );
+    ui.painter()
+        .with_clip_rect(name_area.intersect(ui.clip_rect()))
+        .text(
+            name_area.left_center(),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(13.0),
+            colors.text,
+        );
     ui.painter().text(
         Pos2::new(rect.right() - 9.0, rect.center().y),
         Align2::RIGHT_CENTER,
@@ -1397,14 +1502,16 @@ fn mark_status(snapshot: &DiskUsage, collection: &[Collected], id: NodeId) -> Ma
     if collection.is_empty() {
         return Mark::Clear;
     }
-    let path = snapshot.path(id);
-    for item in collection {
-        if path == item.path {
-            return Mark::Direct;
+    let mut current = id;
+    while current != 0 {
+        if collection.iter().any(|item| item.id == current) {
+            return if current == id {
+                Mark::Direct
+            } else {
+                Mark::Inherited
+            };
         }
-        if path.starts_with(&item.path) {
-            return Mark::Inherited;
-        }
+        current = snapshot.nodes[current].parent;
     }
     Mark::Clear
 }
@@ -1423,7 +1530,6 @@ fn item_menu(
     ui: &mut egui::Ui,
     snapshot: &DiskUsage,
     collection: &[Collected],
-    cached: bool,
     id: NodeId,
 ) -> Action {
     let node = &snapshot.nodes[id];
@@ -1443,7 +1549,7 @@ fn item_menu(
         };
         if ui
             .add_enabled(
-                !cached && node.complete && mark != Mark::Inherited,
+                !protected(&snapshot.path(id)) && mark != Mark::Inherited,
                 egui::Button::new(label),
             )
             .clicked()
@@ -1482,7 +1588,7 @@ fn target_size(snapshot: &DiskUsage, target: Target) -> u64 {
 
 fn footer(app: &mut DiskAnalyzerApp, ctx: &egui::Context) {
     let colors = Palette::get(ctx);
-    let height = if app.status.is_some() { 77.0 } else { 49.0 };
+    let height = if app.status.is_some() { 83.0 } else { 54.0 };
     egui::TopBottomPanel::bottom("footer").exact_height(height).frame(
         egui::Frame::none().fill(colors.surface).inner_margin(egui::Margin::symmetric(16.0, 10.0))
     ).show(ctx, |ui| {
@@ -1497,18 +1603,13 @@ fn footer(app: &mut DiskAnalyzerApp, ctx: &egui::Context) {
             }
         }
         if !app.showing_map() {
-            ui.label(RichText::new("Scans stay on this Mac").size(12.0).color(colors.muted));
+            ui.label(RichText::new("Scans stay on this device").size(12.0).color(colors.muted));
             return;
         }
         ui.horizontal(|ui| {
-            let collected = app.collection.iter().map(|item| item.size).sum::<u64>();
-            let button = ui.add_enabled(
-                !app.busy(),
-                egui::Button::new(format!("Cleanup  ·  {} marked", app.collection.len())).fill(colors.hover).min_size(egui::vec2(134.0, 29.0)),
-            );
-            if button.clicked() {
-                app.collector_open = !app.collector_open;
-            }
+            let label = if app.collection.is_empty() {"Cleanup".to_owned()} else {format!("{} marked   ·   {}", app.collection.len(),size(marked_size(app)))};
+            let button = ui.add_enabled(!app.busy(),egui::Button::new(label).fill(colors.hover).min_size(egui::vec2(145.0,32.0)));
+            if button.clicked() { app.collector_open = !app.collector_open; }
             if let Some(item) = button.dnd_release_payload::<DragItem>() {
                 if item.generation == app.generation && !app.busy() && !app.confirm_open {
                     app.collect(item.id);
@@ -1518,29 +1619,25 @@ fn footer(app: &mut DiskAnalyzerApp, ctx: &egui::Context) {
                 ui.painter().rect_stroke(button.rect, 6.0, Stroke::new(1.5_f32, colors.accent));
             }
             if !app.collection.is_empty() {
-                if ui.add_enabled(!app.busy(), filled_button("Review cleanup", colors.red)).clicked() {
+                if ui.add_enabled(!app.busy(), filled_button("Review cleanup", colors.blue).min_size(egui::vec2(115.0,32.0))).clicked() {
                     app.collector_open = true;
                 }
+                if ui.add_enabled(!app.busy(),egui::Button::new("Clear marks").frame(false)).clicked(){
+                    app.collection.clear();
+                    app.collector_open=false;
+                }
             } else {
-                ui.label(RichText::new("Mark items to build a cleanup list").color(colors.muted).size(11.0));
-            }
-
-            if collected > 0 {
-                ui.label(RichText::new(size(collected)).color(colors.muted));
+                ui.label(RichText::new("Use Mark to select files and folders").color(colors.muted).size(12.0));
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 if let Some(snapshot) = app.snapshot.as_ref().filter(|_| !app.busy()) {
-                    let stats = format!("{} files  ·  {} folders  ·  {:.2} s", snapshot.files, snapshot.folders, snapshot.elapsed.as_secs_f64());
-                    ui.label(RichText::new(stats).size(11.0).color(colors.muted))
-                        .on_hover_text("Counts and elapsed time are for the whole scan.");
-                    if snapshot.unreadable > 0 {
-                        ui.colored_label(colors.warning, format!("{} unavailable", snapshot.unreadable))
-                            .on_hover_text("These entries could not be measured. Permissions and cloud-only items can limit access.");
+                    let partial = snapshot.unreadable>0 || snapshot.skipped_volumes>0;
+                    let mut stats=format!("{} files  ·  {} folders  ·  {:.2} s", snapshot.files, snapshot.folders, snapshot.elapsed.as_secs_f64());
+                    if partial {
+                        stats = format!("{} unavailable  ·  {} mounts   |   {stats}",snapshot.unreadable,snapshot.skipped_volumes);
                     }
-                    if snapshot.skipped_volumes > 0 {
-                        ui.label(RichText::new(format!("{} volume boundaries", snapshot.skipped_volumes)).color(colors.muted).size(11.0))
-                            .on_hover_text("Mount points and APFS links are listed separately to avoid scanning the same data twice.");
-                    }
+                    ui.add(egui::Label::new(RichText::new(stats).size(11.5).color(if partial {colors.warning} else {colors.muted})).truncate(true))
+                        .on_hover_text("Whole scan. Unreadable or cloud-only entries and other volumes are excluded from totals.");
                 } else {
                     ui.label(RichText::new("Discope  ·  Local processing").color(colors.muted).size(11.0));
                 }
@@ -1549,67 +1646,66 @@ fn footer(app: &mut DiskAnalyzerApp, ctx: &egui::Context) {
     });
 }
 
+fn marked_size(app: &DiskAnalyzerApp) -> u64 {
+    app.collection
+        .iter()
+        .fold(0u64, |sum, item| sum.saturating_add(item.size))
+}
+
 fn collector_window(app: &mut DiskAnalyzerApp, ctx: &egui::Context) {
     let colors = Palette::get(ctx);
-    if !app.collector_open || !app.showing_map() || app.busy() {
+    if !app.collector_open || !app.showing_map() || app.busy() || app.confirm_open {
         return;
     }
     let mut open = true;
     egui::Window::new("Cleanup review")
         .open(&mut open)
         .collapsible(false)
-        .default_width(420.0)
-        .anchor(Align2::LEFT_BOTTOM, egui::vec2(17.0, -62.0))
+        .default_width(490.0)
+        .min_width(390.0)
+        .anchor(Align2::LEFT_BOTTOM, egui::vec2(17.0, -92.0))
         .show(ctx, |ui| {
-            ui.set_enabled(!app.confirm_open);
-            ui.label(
-                RichText::new("Review the files and folders marked for deletion.")
-                    .color(colors.muted),
-            );
             if app.collection.is_empty() {
-                ui.label("Use the Mark column or drag items onto the Cleanup button.");
+                ui.label("Select Mark beside a file or folder, or drag it onto Cleanup.");
+                return;
             }
+            ui.label(RichText::new(format!("{} marked   ·   {} measured",app.collection.len(),size(marked_size(app)))).size(17.0).strong().color(colors.accent));
+            ui.label(RichText::new("Moving a folder includes all its contents. Space is released only after Trash is emptied.").color(colors.muted));
+            ui.separator();
             let mut remove = None;
             egui::ScrollArea::vertical()
-                .max_height(230.0)
-                .show(ui, |ui| {
-                    for (index, item) in app.collection.iter().enumerate() {
+                .max_height((ctx.screen_rect().height()*0.32).min(280.0))
+                .show_rows(ui, 44.0, app.collection.len(), |ui,rows| {
+                    for index in rows {
+                        let item = &app.collection[index];
                         ui.horizontal(|ui| {
-                            if ui.small_button("Unmark").clicked() {
-                                remove = Some(index);
-                            }
-                            ui.label(RichText::new(size(item.size)).color(colors.muted));
-                            ui.add(
-                                egui::Label::new(display_name(
-                                    item.path.file_name().unwrap_or(item.path.as_os_str()),
-                                ))
-                                .truncate(true),
-                            )
-                            .on_hover_ui(|ui| {
-                                ui.label(display_name(item.path.as_os_str()));
+                            if ui.button("Unmark").clicked() { remove=Some(index); }
+                            let detail = if app.cached_snapshot { "Saved" } else if !item.complete { "Partial" } else { "" };
+                            ui.label(RichText::new(format!("{} {detail}",size(item.size))).color(if detail.is_empty(){colors.muted}else{colors.warning}));
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(display_name(item.path.file_name().unwrap_or(item.path.as_os_str()))).strong()).truncate(true));
+                                let full=display_name(item.path.as_os_str());
+                                ui.add(egui::Label::new(RichText::new(&full).size(11.0).color(colors.muted)).truncate(true)).on_hover_text(full);
                             });
                         });
                     }
                 });
-            if let Some(index) = remove {
-                app.collection.remove(index);
-            }
+            if let Some(index) = remove { app.collection.remove(index); }
             ui.separator();
-            ui.horizontal(|ui| {
-                let enabled = app.can_clean();
-                if ui
-                    .add_enabled(enabled, egui::Button::new("Preview cleanup"))
-                    .clicked()
-                {
-                    app.preview_cleanup(ctx);
-                }
-                if ui
-                    .add_enabled(enabled, filled_button("Move to Trash…", colors.red))
-                    .clicked()
-                {
-                    app.request_cleanup();
-                }
-            });
+            if app.needs_refresh() {
+                ui.colored_label(colors.warning, if app.cached_snapshot {
+                    "These marks are from a saved scan. Refresh and check the current paths before cleanup."
+                } else {
+                    "Partial folders contain unavailable items or other volumes. Unmark them to continue, or open them and mark readable items."
+                });
+                if ui.add(filled_button("Refresh and verify marks", colors.blue)).clicked() {app.rescan(ctx);}
+            } else {
+                ui.horizontal(|ui| {
+                    let enabled = app.can_clean();
+                    if ui.add_enabled(enabled, egui::Button::new("Check access")).on_hover_text("Check the marked paths without moving anything").clicked() {app.preview_cleanup(ctx);}
+                    if ui.add_enabled(enabled, filled_button("Move to Trash…", colors.red)).clicked() {app.request_cleanup();}
+                });
+            }
         });
     app.collector_open &= open;
 }
@@ -1619,16 +1715,33 @@ fn confirmation(app: &mut DiskAnalyzerApp, ctx: &egui::Context) {
     if !app.confirm_open {
         return;
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.confirm_open = false;
+        return;
+    }
     egui::Window::new("Confirm Move to Trash")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(format!(
-                "Move {} collected item(s) to Trash?",
-                app.collection.len()
+                "Move {} marked item(s) to Trash?   ·   {}",
+                app.collection.len(),
+                size(marked_size(app))
             ));
             ui.label("Marked folders will be moved with everything inside them.");
+            egui::ScrollArea::vertical()
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for item in &app.collection {
+                        ui.label(
+                            RichText::new(display_name(item.path.as_os_str()))
+                                .size(12.0)
+                                .color(colors.muted),
+                        );
+                    }
+                });
+            ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
                     app.confirm_open = false;
@@ -1694,6 +1807,22 @@ mod tests {
             }
         };
 
+        // Hit the folder mark in a saved scan, undo it, and enter the same folder.
+        app.cached_snapshot = true;
+        frame(&mut app, Vec::new());
+        click(&mut app, egui::pos2(1036.0, 294.0));
+        assert_eq!(app.collection.len(), 1);
+        assert_eq!(app.focus(), 0);
+        assert!(!app.can_clean());
+        click(&mut app, egui::pos2(1036.0, 294.0));
+        assert!(app.collection.is_empty());
+        app.cached_snapshot = false;
+        frame(&mut app, Vec::new());
+        click(&mut app, egui::pos2(1036.0, 263.0));
+        assert_eq!(app.collection.len(), 1);
+        assert!(app.can_clean());
+        click(&mut app, egui::pos2(1036.0, 263.0));
+        assert!(app.collection.is_empty());
         let folder = app.chart.center + egui::vec2(0.0, app.chart.hub + 12.0);
         click(&mut app, folder);
         assert_eq!(app.focus(), 1);
@@ -1707,7 +1836,7 @@ mod tests {
         assert!(app.collector_open);
         app.collector_open = false;
 
-        let list_back = egui::pos2(679.0, 226.0);
+        let list_back = egui::pos2(626.0, 226.0);
         click(&mut app, list_back);
         assert_eq!(app.focus(), 0);
         click(&mut app, list_back);

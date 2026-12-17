@@ -5,7 +5,8 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const VERSION: &[u8; 8] = b"DSCOPE01";
+const LEGACY: &[u8; 8] = b"DSCOPE01";
+const VERSION: &[u8; 8] = b"DSCOPE02";
 const RECORD_BYTES: u64 = 25;
 const MAX_NODES: usize = 16_000_000;
 const MAX_PATH_BYTES: usize = 128 * 1024;
@@ -79,7 +80,7 @@ impl Cache {
 
     pub fn summary(&self) -> io::Result<Summary> {
         let mut file = BufReader::new(File::open(self.0.join("last-scan"))?);
-        header(&mut file).map(|(summary, _)| summary)
+        header(&mut file).map(|(summary, _, _)| summary)
     }
 
     pub fn save(&self, usage: &DiskUsage) -> io::Result<()> {
@@ -105,6 +106,7 @@ impl Cache {
             }
             for node in &usage.nodes {
                 writer.write_all(&node.size.to_le_bytes())?;
+                writer.write_all(&node.logical.to_le_bytes())?;
                 for index in [node.parent, node.first_child, node.child_count] {
                     writer.write_all(&(index as u32).to_le_bytes())?;
                 }
@@ -114,7 +116,9 @@ impl Cache {
                     Kind::Unreadable => 2,
                     Kind::OtherVolume => 3,
                 };
-                writer.write_all(&[kind | (u8::from(node.hidden) << 2)])?;
+                writer.write_all(&[kind
+                    | (u8::from(node.hidden) << 2)
+                    | (u8::from(node.complete) << 3)])?;
                 write_name(&mut writer, &node.name)?;
             }
             writer.flush()
@@ -125,17 +129,20 @@ impl Cache {
         let file = File::open(self.0.join("last-scan"))?;
         let length = file.metadata()?.len();
         let mut reader = BufReader::with_capacity(256 * 1024, file);
-        let (summary, count) = header(&mut reader)?;
-        if length < count as u64 * RECORD_BYTES {
+        let (summary, count, has_logical) = header(&mut reader)?;
+        let record_bytes = RECORD_BYTES + if has_logical { 8 } else { 0 };
+        if length < count as u64 * record_bytes {
             return Err(invalid());
         }
         let mut nodes = Vec::<Node>::new();
+        nodes.try_reserve_exact(count).map_err(io::Error::other)?;
         let mut name_bytes = Vec::new();
         for id in 0..count {
             if id % 4096 == 0 {
                 control.check()?;
             }
             let size = number(&mut reader)?;
+            let logical = if has_logical { number(&mut reader)? } else { 0 };
             let parent = index(&mut reader)?;
             let first_child = index(&mut reader)?;
             let child_count = index(&mut reader)?;
@@ -166,10 +173,11 @@ impl Cache {
             nodes.push(Node {
                 name,
                 size,
+                logical,
                 kind,
                 identity: Identity::default(),
                 hidden: flags[0] & 4 != 0,
-                complete: false,
+                complete: has_logical && flags[0] & 8 != 0,
                 parent,
                 first_child,
                 child_count,
@@ -182,14 +190,16 @@ impl Cache {
             if node.kind == Kind::Folder {
                 let mut previous = u64::MAX;
                 let mut total = 0_u64;
+                let mut logical = 0_u64;
                 for child in &nodes[node.first_child..node.first_child + node.child_count] {
                     if child.parent != id || child.size > previous {
                         return Err(invalid());
                     }
                     total = total.checked_add(child.size).ok_or_else(invalid)?;
+                    logical = logical.saturating_add(child.logical);
                     previous = child.size;
                 }
-                if node.size != total {
+                if node.size != total || node.logical != logical {
                     return Err(invalid());
                 }
             }
@@ -202,6 +212,8 @@ impl Cache {
             unreadable: summary.unreadable,
             skipped_volumes: summary.skipped_volumes,
             elapsed: summary.elapsed,
+            has_logical,
+            space: None,
         })
     }
 
@@ -243,10 +255,10 @@ impl Cache {
     }
 }
 
-fn header(reader: &mut impl Read) -> io::Result<(Summary, usize)> {
+fn header(reader: &mut impl Read) -> io::Result<(Summary, usize, bool)> {
     let mut version = [0; 8];
     reader.read_exact(&mut version)?;
-    if &version != VERSION {
+    if &version != VERSION && &version != LEGACY {
         return Err(invalid());
     }
     let root = PathBuf::from(read_name(reader, &mut Vec::new())?);
@@ -271,6 +283,7 @@ fn header(reader: &mut impl Read) -> io::Result<(Summary, usize)> {
             elapsed,
         },
         count as usize,
+        &version == VERSION,
     ))
 }
 
@@ -371,11 +384,38 @@ mod tests {
         for (index, node) in restored.nodes.iter().enumerate() {
             assert_eq!(restored.path(index), usage.path(index));
             assert_eq!(node.hidden, usage.nodes[index].hidden);
-            assert!(!node.complete);
+            assert_eq!(node.complete, usage.nodes[index].complete);
+            assert_eq!(node.logical, usage.nodes[index].logical);
+            assert_eq!(node.identity, Identity::default());
         }
         assert!(!cache.dark());
         cache.save_appearance(true).unwrap();
         assert!(cache.dark());
+    }
+
+    #[test]
+    fn opens_v010_scans_without_inventing_sizes_or_identities() {
+        let folder = Fixture::new();
+        let cache = Cache::for_test(folder.0.clone());
+        let mut legacy = LEGACY.to_vec();
+        write_name(&mut legacy, folder.0.as_os_str()).unwrap();
+        for value in [4096u64, 1, 1, 0, 0, 1, 2] {
+            legacy.extend(value.to_le_bytes());
+        }
+        for (name, first, children, kind) in [("folder", 1u32, 1u32, 0u8), ("file", 0, 0, 1)] {
+            legacy.extend(4096u64.to_le_bytes());
+            for index in [0u32, first, children] {
+                legacy.extend(index.to_le_bytes());
+            }
+            legacy.push(kind);
+            write_name(&mut legacy, OsStr::new(name)).unwrap();
+        }
+        fs::write(folder.0.join("last-scan"), legacy).unwrap();
+        let restored = cache.load(&ScanControl::default()).unwrap();
+        assert!(!restored.has_logical);
+        assert_eq!(restored.size(), 4096);
+        assert_eq!(restored.nodes[1].identity, Identity::default());
+        assert!(!restored.nodes[1].complete);
     }
 
     #[test]

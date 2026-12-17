@@ -93,7 +93,7 @@ impl BulkReader {
                 | ATTR_CMN_FILEID,
             volattr: 0,
             dirattr: ATTR_DIR_MOUNTSTATUS,
-            fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE,
+            fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
             forkattr: 0,
         };
         if self.buffer.is_empty() {
@@ -220,13 +220,16 @@ fn decode(record: &[u8], device: u64) -> Option<Option<Entry>> {
     let mut entry = Entry::new(OsStr::from_bytes(name).to_owned(), kind, identity);
     entry.hidden |= flags & UF_HIDDEN != 0;
     if kind == Kind::File {
-        if files & (ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
-            != (ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
+        if files & (ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
+            != (ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH)
         {
             return None;
         }
         entry.links = take_u32(record, &mut offset)?;
         entry.size =
+            i64::from_ne_bytes(record.get(offset..offset + 8)?.try_into().ok()?).max(0) as u64;
+        offset += 8;
+        entry.logical =
             i64::from_ne_bytes(record.get(offset..offset + 8)?.try_into().ok()?).max(0) as u64;
     }
     Some(Some(entry))

@@ -20,11 +20,12 @@ The macOS build is ad hoc signed. The Windows build is unsigned. Linux requires 
 - Click a segment or folder to drill down without rescanning. Use the folder list’s back arrow to go up one level, or use **Open in Finder** on macOS to see the current folder.
 - Reopen **Last scan** after relaunch. Use the **Hidden** filter, search by name, and switch between light and dark mode.
 - Choose **Save result** to export the current folder’s files and subfolders as an Excel workbook or CSV. Reports include names, types, byte counts, and readable sizes. A subfolder’s size includes its contents.
-- Mark items for cleanup, preview the list, and confirm **Move to Trash**. A reopened scan requires a fresh scan before cleanup.
+- Choose **Mark** beside each file or folder, or use Command-click on macOS and Ctrl-click on Windows or Linux. **Undo** removes one mark. Marking a folder includes all its children once. Use **Scan parent** to find the starting folder in its parent’s list.
+- Select **Review cleanup** to inspect paths and sizes. From a saved scan, choose **Refresh and verify marks** first. Discope returns to the same folder when possible. Review the fresh results and confirm **Move to Trash**. A partial folder must be fully measured before cleanup. You can mark individual readable items inside it instead.
 
 ## How sizes are counted
 
-macOS and Linux report allocated file bytes and count hard-linked storage once per scan. Windows reports logical file lengths. Discope uses a macOS-specific scanner for APFS and shows available startup and mounted volumes. APFS snapshots, shared clone blocks, purgeable space, and separate volumes can affect comparisons with Finder. Entries that cannot be measured are marked unavailable. Discope reads local file metadata and keeps the latest scan index on the device.
+On macOS and Linux, **Size on disk** totals allocated file bytes and counts hard-linked storage once per scan. **File size** sums the lengths of the files at each path. Hover over a row for exact bytes. The disk capacity and free space are separate filesystem readings. A ≥ symbol means a folder’s measured total is partial. Excel and CSV exports include the measurement status. Marked totals describe measured files and cannot predict the space recovered after emptying Trash. Windows reports logical file lengths. Discope uses a macOS-specific scanner for APFS and shows available startup and mounted volumes. APFS snapshots, shared clone blocks, purgeable space, and separate volumes can affect comparisons with Finder. Entries that cannot be measured are marked unavailable. Discope reads local file metadata and keeps the latest scan index on the device.
 
 ## Build from source
 

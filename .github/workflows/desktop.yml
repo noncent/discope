@@ -1,0 +1,85 @@
+name: Build Discope desktop packages
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: Windows-x64
+          - os: ubuntu-24.04
+            name: Linux-x64
+          - os: macos-15
+            name: macOS-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Linux linker and virtual display
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.15.2
+          cat > "$RUNNER_TEMP/link-linux" <<'SH'
+          #!/bin/bash
+          exec "$RUNNER_TEMP/zig/bin/python" -m ziglang cc -target x86_64-linux-gnu.2.28 "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/link-linux"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$RUNNER_TEMP/link-linux" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri libxkbcommon-x11-0
+      - name: Build and test
+        shell: bash
+        run: |
+          set -eo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo build --release --locked
+          cargo test --release --locked
+          mkdir -p smoke/nested
+          printf Discope > smoke/nested/sample
+          printf test > smoke/.hidden
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory Discope-Windows-x64
+          Copy-Item target/release/disk-analyzer.exe Discope-Windows-x64/Discope.exe
+          Copy-Item README.md, LICENSE Discope-Windows-x64/
+          $summary = & ./Discope-Windows-x64/Discope.exe --scan smoke
+          Write-Output $summary
+          if ($LASTEXITCODE -ne 0 -or $summary -notmatch '11 logical bytes .* 2 files .* 2 folders .* 0 unreadable') { throw 'Windows scan failed' }
+          Compress-Archive -Path Discope-Windows-x64 -DestinationPath Discope-Windows-x64.zip
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir Discope-Linux-x64
+          cp target/release/disk-analyzer Discope-Linux-x64/discope
+          cp README.md LICENSE Discope-Linux-x64/
+          ./Discope-Linux-x64/discope --scan smoke | tee scan.log
+          grep '11 logical bytes .* 2 files .* 2 folders .* 0 unreadable' scan.log
+          objdump -T Discope-Linux-x64/discope | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1
+          timeout 8s xvfb-run -a ./Discope-Linux-x64/discope smoke && exit 1 || test "$?" = 124
+          tar -czf Discope-Linux-x64.tar.gz Discope-Linux-x64
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          ./build.sh
+          target/release/Discope.app/Contents/MacOS/disk-analyzer --scan smoke | tee scan.log
+          grep '11 logical bytes .* 2 files .* 2 folders .* 0 unreadable' scan.log
+          ditto -c -k --keepParent target/release/Discope.app Discope-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Discope-${{ matrix.name }}
+          path: Discope-${{ matrix.name }}.*
+          if-no-files-found: error
+          retention-days: 7
